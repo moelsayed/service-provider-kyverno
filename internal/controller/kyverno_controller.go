@@ -70,6 +70,12 @@ const (
 	requestSuffixMCP = "mcp"
 	// helmReleaseMaxFailures is the maximum number of consecutive failures from the HelmRelease conditions before the controller stops retrying and surfaces the failure in the Kyverno resource status.
 	helmReleaseMaxFailures = 5
+	// progressCheckInterval is how long to wait before checking the HelmRelease again while it is not ready.
+	// Status changes of the HelmRelease don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	progressCheckInterval = 10 * time.Second
+	// requeueAfterHelmReleaseFailure is how long to wait before checking a failed HelmRelease again, so that the
+	// helmReleaseMaxFailures attempts are spread over a few minutes and Flux has time to retry in between.
+	requeueAfterHelmReleaseFailure = time.Minute
 )
 
 // clusterAccessName is the name of the access object containing the kubeconfig for the mcp target cluster.
@@ -183,7 +189,7 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 	}
 
 	serviceprovider.StatusProgressing(svcobj, "Waiting", "HelmRelease not yet processed by Flux")
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 }
 
 // applyHelmReleaseCondition maps a HelmRelease Ready condition onto the Kyverno status.
@@ -197,7 +203,7 @@ func (r *KyvernoReconciler) applyHelmReleaseCondition(svcobj *apiv1alpha1.Kyvern
 		return r.handleHelmReleaseFailure(svcobj, cond.Message)
 	default: // ConditionUnknown — still progressing
 		serviceprovider.StatusProgressing(svcobj, cond.Reason, cond.Message)
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
 }
 
@@ -215,7 +221,7 @@ func (r *KyvernoReconciler) handleHelmReleaseFailure(svcobj *apiv1alpha1.Kyverno
 		"HelmRelease failed (attempt %d/%d): %s",
 		svcobj.Status.HelmReleaseFailureCount, helmReleaseMaxFailures, message,
 	))
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: requeueAfterHelmReleaseFailure}, nil
 }
 
 // Delete is called in reconciliation when the Kyverno resource is marked for deletion
