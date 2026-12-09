@@ -21,10 +21,14 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 	readyCondition := func(status metav1.ConditionStatus) []metav1.Condition {
 		return []metav1.Condition{{Type: "Ready", Status: status, Reason: "Reason", Message: "message"}}
 	}
+	staleReadyCondition := func(status metav1.ConditionStatus) []metav1.Condition {
+		return []metav1.Condition{{Type: "Ready", Status: status, Reason: "Reason", Message: "message", ObservedGeneration: 1}}
+	}
 
 	tests := []struct {
 		name             string
 		conditions       []metav1.Condition
+		generation       int64
 		failureCount     int
 		wantRequeueAfter time.Duration
 		wantPhase        string
@@ -56,6 +60,24 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantFailureCount: 2,
 		},
 		{
+			name:             "ready of an older generation requeues",
+			conditions:       staleReadyCondition(metav1.ConditionTrue),
+			generation:       2,
+			failureCount:     2,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 2,
+		},
+		{
+			name:             "failure of an older generation isn't counted",
+			conditions:       staleReadyCondition(metav1.ConditionFalse),
+			generation:       2,
+			failureCount:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+		},
+		{
 			name:             "failure at the limit gives up",
 			conditions:       readyCondition(metav1.ConditionFalse),
 			failureCount:     helmReleaseMaxFailures - 1,
@@ -69,7 +91,7 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			hr := &helmv2.HelmRelease{
-				ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace, Generation: tc.generation},
 				Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions},
 			}
 			platformClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hr).Build()

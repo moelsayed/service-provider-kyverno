@@ -71,7 +71,8 @@ const (
 	// helmReleaseMaxFailures is the maximum number of consecutive failures from the HelmRelease conditions before the controller stops retrying and surfaces the failure in the Kyverno resource status.
 	helmReleaseMaxFailures = 5
 	// progressCheckInterval is how long to wait before checking the HelmRelease again while it is not ready.
-	// Status changes of the HelmRelease don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	// Status changes of the HelmRelease don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
 	// requeueAfterHelmReleaseFailure is how long to wait before checking a failed HelmRelease again, so that the
 	// helmReleaseMaxFailures attempts are spread over a few minutes and Flux has time to retry in between.
@@ -184,6 +185,12 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 	for _, cond := range hr.Status.Conditions {
 		if cond.Type != "Ready" {
 			continue
+		}
+		// Flux stamps the generation it reconciled on each condition. A Ready condition of an older
+		// generation belongs to the previous spec, so neither count it as a failure nor report Ready.
+		if cond.ObservedGeneration != hr.Generation {
+			serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to reconcile the latest HelmRelease changes")
+			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 		}
 		return r.applyHelmReleaseCondition(svcobj, cond)
 	}
