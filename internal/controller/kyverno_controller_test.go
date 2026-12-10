@@ -19,6 +19,7 @@ import (
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-kyverno/api/v1alpha1"
+	internalstatus "github.com/openmcp-project/service-provider-kyverno/internal/status"
 )
 
 const (
@@ -42,6 +43,8 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 		conditions       []metav1.Condition
 		generation       int64
 		ociRepository    bool
+		ociGeneration    int64
+		ociConditions    []metav1.Condition // nil: Ready=True for generation 0
 		ociRevision      string
 		hrDigest         string
 		failureCount     int
@@ -144,6 +147,51 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantFailureCount: 2,
 		},
 		{
+			name:             "ready for the artifact of an OCIRepository not reconciled for its current generation requeues",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociGeneration:    2,
+			ociConditions:    staleReadyCondition(metav1.ConditionTrue),
+			ociRevision:      "2.0.0@" + previousDigest,
+			hrDigest:         previousDigest,
+			failureCount:     2,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 2,
+		},
+		{
+			name:             "OCIRepository not yet processed by Flux requeues",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociConditions:    []metav1.Condition{},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+		},
+		{
+			name:             "OCIRepository not ready requeues without counting a failure",
+			conditions:       readyCondition(metav1.ConditionFalse),
+			ociRepository:    true,
+			ociConditions:    readyCondition(metav1.ConditionFalse),
+			ociRevision:      currentRevision,
+			hrDigest:         currentDigest,
+			failureCount:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+		},
+		{
+			name:          "stalled OCIRepository fails without requeue or counting a failure",
+			conditions:    readyCondition(metav1.ConditionFalse),
+			ociRepository: true,
+			ociConditions: append(readyCondition(metav1.ConditionFalse),
+				metav1.Condition{Type: "Stalled", Status: metav1.ConditionTrue, Reason: "Reason"}),
+			ociRevision:      currentRevision,
+			hrDigest:         currentDigest,
+			failureCount:     1,
+			wantPhase:        internalstatus.StatusPhaseFailed,
+			wantFailureCount: 1,
+		},
+		{
 			name:             "failure at the limit gives up",
 			conditions:       readyCondition(metav1.ConditionFalse),
 			failureCount:     helmReleaseMaxFailures - 1,
@@ -158,7 +206,13 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			}
 			objs := []client.Object{hr}
 			if tc.ociRepository {
-				ociRepo := &sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace}}
+				ociRepo := &sourcev1.OCIRepository{
+					ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace, Generation: tc.ociGeneration},
+					Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConditions},
+				}
+				if tc.ociConditions == nil {
+					ociRepo.Status.Conditions = readyCondition(metav1.ConditionTrue)
+				}
 				if tc.ociRevision != "" {
 					ociRepo.Status.Artifact = &meta.Artifact{Revision: tc.ociRevision}
 				}
