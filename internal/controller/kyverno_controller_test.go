@@ -2,22 +2,34 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-kyverno/api/v1alpha1"
 )
 
+const (
+	testTenantNamespace = "tenant"
+	currentRevision     = "3.0.0@sha256:current"
+	currentDigest       = "sha256:current"
+	previousDigest      = "sha256:previous"
+)
+
 func TestReconcileHelmReleaseStatus(t *testing.T) {
-	const tenantNamespace = "tenant"
+	const tenantNamespace = testTenantNamespace
 	readyCondition := func(status metav1.ConditionStatus) []metav1.Condition {
 		return []metav1.Condition{{Type: "Ready", Status: status, Reason: "Reason", Message: "message"}}
 	}
@@ -29,6 +41,9 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 		name             string
 		conditions       []metav1.Condition
 		generation       int64
+		ociRepository    bool
+		ociRevision      string
+		hrDigest         string
 		failureCount     int
 		wantRequeueAfter time.Duration
 		wantPhase        string
@@ -78,6 +93,57 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantFailureCount: 1,
 		},
 		{
+			name:             "ready for the previous chart requeues without touching the failure count",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         previousDigest,
+			failureCount:     2,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 2,
+		},
+		{
+			name:             "failure for the previous chart isn't counted",
+			conditions:       readyCondition(metav1.ConditionFalse),
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         previousDigest,
+			failureCount:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+		},
+		{
+			name:             "ready for the current chart resets the failure count without requeue",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         currentDigest,
+			failureCount:     2,
+			wantPhase:        serviceprovider.StatusPhaseReady,
+			wantFailureCount: 0,
+		},
+		{
+			name:             "failure for the current chart is counted",
+			conditions:       readyCondition(metav1.ConditionFalse),
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         currentDigest,
+			failureCount:     1,
+			wantRequeueAfter: requeueAfterHelmReleaseFailure,
+			wantFailureCount: 2,
+		},
+		{
+			name:             "OCIRepository without artifact keeps the HelmRelease verdict",
+			conditions:       readyCondition(metav1.ConditionFalse),
+			ociRepository:    true,
+			hrDigest:         previousDigest,
+			failureCount:     1,
+			wantRequeueAfter: requeueAfterHelmReleaseFailure,
+			wantFailureCount: 2,
+		},
+		{
 			name:             "failure at the limit gives up",
 			conditions:       readyCondition(metav1.ConditionFalse),
 			failureCount:     helmReleaseMaxFailures - 1,
@@ -86,15 +152,19 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			if err := helmv2.AddToScheme(scheme); err != nil {
-				t.Fatal(err)
-			}
 			hr := &helmv2.HelmRelease{
 				ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace, Generation: tc.generation},
-				Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions},
+				Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions, LastAttemptedRevisionDigest: tc.hrDigest},
 			}
-			platformClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hr).Build()
+			objs := []client.Object{hr}
+			if tc.ociRepository {
+				ociRepo := &sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace}}
+				if tc.ociRevision != "" {
+					ociRepo.Status.Artifact = &meta.Artifact{Revision: tc.ociRevision}
+				}
+				objs = append(objs, ociRepo)
+			}
+			platformClient := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).Build()
 			r := &KyvernoReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
 			obj := &apiv1alpha1.Kyverno{}
 			obj.Status.HelmReleaseFailureCount = tc.failureCount
@@ -114,4 +184,53 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileHelmReleaseStatus_OCIRepositoryGetError(t *testing.T) {
+	hr := &helmv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: testTenantNamespace},
+		Status: helmv2.HelmReleaseStatus{
+			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reason"}},
+		},
+	}
+	platformClient := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(hr).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*sourcev1.OCIRepository); ok {
+					return errors.New("boom")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &KyvernoReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+
+	if _, err := r.reconcileHelmReleaseStatus(context.Background(), &apiv1alpha1.Kyverno{}, testTenantNamespace); err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	for revision, want := range map[string]string{
+		"3.0.0@sha256:abc": "sha256:abc",
+		"sha256:abc":       "sha256:abc",
+	} {
+		if got := artifactDigest(revision); got != want {
+			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := helmv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	return scheme
 }

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fluxcd/pkg/apis/meta"
@@ -192,6 +193,15 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 			serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to reconcile the latest HelmRelease changes")
 			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 		}
+		current, err := r.attemptedCurrentChart(ctx, hr, tenantNamespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !current {
+			// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
+			serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to apply the current chart")
+			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+		}
 		return r.applyHelmReleaseCondition(svcobj, cond)
 	}
 
@@ -215,6 +225,37 @@ func (r *KyvernoReconciler) applyHelmReleaseCondition(svcobj *apiv1alpha1.Kyvern
 }
 
 // handleHelmReleaseFailure increments the failure counter.
+// attemptedCurrentChart reports whether the HelmRelease's conditions belong to the OCIRepository's current
+// artifact. The chart version is set on the OCIRepository, so a version change doesn't change the
+// HelmRelease's generation, and its Ready condition can still belong to the previous chart. helm-controller
+// records the digest of the artifact it last attempted. Without an OCIRepository or artifact there is nothing
+// newer to catch up to, so the HelmRelease's own verdict stands.
+func (r *KyvernoReconciler) attemptedCurrentChart(ctx context.Context, hr *helmv2.HelmRelease, tenantNamespace string) (bool, error) {
+	ociRepo := &sourcev1.OCIRepository{}
+	if err := r.PlatformCluster.Client().Get(ctx, client.ObjectKey{
+		Name:      OCIRepositoryName,
+		Namespace: tenantNamespace,
+	}, ociRepo); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("failed to get OCIRepository: %w", err)
+	}
+	if ociRepo.Status.Artifact == nil {
+		return true, nil
+	}
+	return hr.Status.LastAttemptedRevisionDigest == artifactDigest(ociRepo.Status.Artifact.Revision), nil
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
+}
+
 func (r *KyvernoReconciler) handleHelmReleaseFailure(svcobj *apiv1alpha1.Kyverno, message string) (ctrl.Result, error) {
 	svcobj.Status.HelmReleaseFailureCount++
 	if svcobj.Status.HelmReleaseFailureCount >= helmReleaseMaxFailures {
