@@ -26,6 +26,7 @@ import (
 
 const (
 	testTenantNamespace = "tenant"
+	testReason          = "Reason"
 	currentRevision     = "3.0.0@sha256:current"
 	currentDigest       = "sha256:current"
 	previousDigest      = "sha256:previous"
@@ -36,10 +37,10 @@ const (
 func TestReconcileHelmReleaseStatus(t *testing.T) {
 	const tenantNamespace = testTenantNamespace
 	readyCondition := func(status metav1.ConditionStatus) []metav1.Condition {
-		return []metav1.Condition{{Type: "Ready", Status: status, Reason: "Reason", Message: "message"}}
+		return []metav1.Condition{{Type: meta.ReadyCondition, Status: status, Reason: testReason, Message: "message"}}
 	}
 	staleReadyCondition := func(status metav1.ConditionStatus) []metav1.Condition {
-		return []metav1.Condition{{Type: "Ready", Status: status, Reason: "Reason", Message: "message", ObservedGeneration: 1}}
+		return []metav1.Condition{{Type: meta.ReadyCondition, Status: status, Reason: testReason, Message: "message", ObservedGeneration: 1}}
 	}
 
 	tests := []struct {
@@ -166,7 +167,7 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 		{
 			name: "failure before attempting the current chart surfaces the error without counting it",
 			conditions: []metav1.Condition{
-				{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "ValuesError: boom"},
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "ValuesError: boom"},
 			},
 			ociRepository:    true,
 			ociRevision:      currentRevision,
@@ -180,8 +181,8 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 		{
 			name: "stall before any attempt is counted",
 			conditions: []metav1.Condition{
-				{Type: "Ready", Status: metav1.ConditionFalse, Reason: "Reason", Message: "boom"},
-				{Type: "Stalled", Status: metav1.ConditionTrue, Reason: "Reason"},
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: testReason, Message: "boom"},
+				{Type: "Stalled", Status: metav1.ConditionTrue, Reason: testReason},
 			},
 			ociRepository:    true,
 			ociRevision:      currentRevision,
@@ -236,7 +237,7 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			conditions:    readyCondition(metav1.ConditionFalse),
 			ociRepository: true,
 			ociConditions: append(readyCondition(metav1.ConditionFalse),
-				metav1.Condition{Type: "Stalled", Status: metav1.ConditionTrue, Reason: "Reason"}),
+				metav1.Condition{Type: "Stalled", Status: metav1.ConditionTrue, Reason: testReason}),
 			ociRevision:      currentRevision,
 			hrDigest:         currentDigest,
 			failureCount:     1,
@@ -289,7 +290,7 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 				t.Errorf("failure count: got %d, want %d", obj.Status.HelmReleaseFailureCount, tc.wantFailureCount)
 			}
 			if tc.wantMessage != "" {
-				ready := apimeta.FindStatusCondition(obj.Status.Conditions, "Ready")
+				ready := apimeta.FindStatusCondition(obj.Status.Conditions, meta.ReadyCondition)
 				if ready == nil || !strings.Contains(ready.Message, tc.wantMessage) {
 					t.Errorf("Ready condition message: got %+v, want it to contain %q", ready, tc.wantMessage)
 				}
@@ -302,7 +303,7 @@ func TestReconcileHelmReleaseStatus_OCIRepositoryGetError(t *testing.T) {
 	hr := &helmv2.HelmRelease{
 		ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: testTenantNamespace},
 		Status: helmv2.HelmReleaseStatus{
-			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reason"}},
+			Conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: testReason}},
 		},
 	}
 	platformClient := fake.NewClientBuilder().

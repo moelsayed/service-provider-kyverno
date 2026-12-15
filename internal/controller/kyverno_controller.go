@@ -192,32 +192,35 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 		}
 	}
 
-	for _, cond := range hr.Status.Conditions {
-		if cond.Type != "Ready" {
-			continue
-		}
-		// Flux stamps the generation it reconciled on each condition. A Ready condition of an older
-		// generation belongs to the previous spec, so neither count it as a failure nor report Ready.
-		if cond.ObservedGeneration != hr.Generation {
-			serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to reconcile the latest HelmRelease changes")
-			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
-		}
-		if !attemptedCurrentChart(hr, ociRepo) {
-			// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
-			// helm-controller can fail before it attempts the current chart (e.g. invalid values) and then keeps the
-			// previous revision, so surface its error instead of hiding it.
-			msg := "Waiting for Flux to apply the current chart"
-			if cond.Status == metav1.ConditionFalse && cond.Message != "" {
-				msg += ": " + cond.Message
-			}
-			serviceprovider.StatusProgressing(svcobj, "Waiting", msg)
-			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
-		}
-		return r.applyHelmReleaseCondition(svcobj, cond)
+	cond := apimeta.FindStatusCondition(hr.Status.Conditions, meta.ReadyCondition)
+	if cond == nil {
+		serviceprovider.StatusProgressing(svcobj, "Waiting", "HelmRelease not yet processed by Flux")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
+	return r.reconcileReadyCondition(svcobj, hr, ociRepo, *cond)
+}
 
-	serviceprovider.StatusProgressing(svcobj, "Waiting", "HelmRelease not yet processed by Flux")
-	return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+// reconcileReadyCondition maps the HelmRelease's Ready condition onto the Kyverno status, accounting for Flux's
+// generation stamping and the chart-version catch-up before delegating to applyHelmReleaseCondition.
+func (r *KyvernoReconciler) reconcileReadyCondition(svcobj *apiv1alpha1.Kyverno, hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository, cond metav1.Condition) (ctrl.Result, error) {
+	// Flux stamps the generation it reconciled on each condition. A Ready condition of an older
+	// generation belongs to the previous spec, so neither count it as a failure nor report Ready.
+	if cond.ObservedGeneration != hr.Generation {
+		serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to reconcile the latest HelmRelease changes")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	}
+	if !attemptedCurrentChart(hr, ociRepo) {
+		// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
+		// helm-controller can fail before it attempts the current chart (e.g. invalid values) and then keeps the
+		// previous revision, so surface its error instead of hiding it.
+		msg := "Waiting for Flux to apply the current chart"
+		if cond.Status == metav1.ConditionFalse && cond.Message != "" {
+			msg += ": " + cond.Message
+		}
+		serviceprovider.StatusProgressing(svcobj, "Waiting", msg)
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	}
+	return r.applyHelmReleaseCondition(svcobj, cond)
 }
 
 // applyHelmReleaseCondition maps a HelmRelease Ready condition onto the Kyverno status.
