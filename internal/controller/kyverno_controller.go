@@ -204,7 +204,13 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 		}
 		if !attemptedCurrentChart(hr, ociRepo) {
 			// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
-			serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to apply the current chart")
+			// helm-controller can fail before it attempts the current chart (e.g. invalid values) and then keeps the
+			// previous revision, so surface its error instead of hiding it.
+			msg := "Waiting for Flux to apply the current chart"
+			if cond.Status == metav1.ConditionFalse && cond.Message != "" {
+				msg += ": " + cond.Message
+			}
+			serviceprovider.StatusProgressing(svcobj, "Waiting", msg)
 			return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 		}
 		return r.applyHelmReleaseCondition(svcobj, cond)
@@ -270,17 +276,28 @@ func applyOCIRepositoryStatus(svcobj *apiv1alpha1.Kyverno, ociRepo *sourcev1.OCI
 // attemptedCurrentChart reports whether the HelmRelease's conditions belong to the OCIRepository's current
 // artifact. The chart version is set on the OCIRepository, so a version change doesn't change the
 // HelmRelease's generation, and its Ready condition can still belong to the previous chart. helm-controller
-// records the digest of the artifact it last attempted. Without an OCIRepository or artifact there is nothing
-// newer to catch up to, so the HelmRelease's own verdict stands.
+// records the artifact revision it last attempted to install or upgrade (see attemptedArtifact). Without an
+// OCIRepository or artifact there is nothing newer to catch up to, so the HelmRelease's own verdict stands.
 func attemptedCurrentChart(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) bool {
 	if ociRepo == nil || ociRepo.Status.Artifact == nil {
 		return true
 	}
-	return hr.Status.LastAttemptedRevisionDigest == artifactDigest(ociRepo.Status.Artifact.Revision)
+	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+	if hr.Status.LastAttemptedRevisionDigest == "" && apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.StalledCondition) {
+		return true
+	}
+	return attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, ociRepo.Status.Artifact.Revision)
+}
+
+// attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
+// artifact revision. helm-controller records only the digest part of "<tag>@<digest>" for a semver tag and the
+// whole revision for any other tag (mutateChartWithSourceRevision).
+func attemptedArtifact(lastAttemptedRevisionDigest, revision string) bool {
+	return lastAttemptedRevisionDigest == revision || lastAttemptedRevisionDigest == artifactDigest(revision)
 }
 
 // artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
-// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+// "<tag>@<digest>" or "<digest>".
 func artifactDigest(revision string) string {
 	if _, digest, found := strings.Cut(revision, "@"); found {
 		return digest

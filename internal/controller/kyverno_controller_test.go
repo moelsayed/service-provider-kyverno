@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -27,6 +29,8 @@ const (
 	currentRevision     = "3.0.0@sha256:current"
 	currentDigest       = "sha256:current"
 	previousDigest      = "sha256:previous"
+	latestCurrent       = "latest@sha256:current"
+	latestPrevious      = "latest@sha256:previous"
 )
 
 func TestReconcileHelmReleaseStatus(t *testing.T) {
@@ -51,6 +55,7 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 		wantRequeueAfter time.Duration
 		wantPhase        string
 		wantFailureCount int
+		wantMessage      string // substring of the Kyverno Ready condition message, if set
 	}{
 		{
 			name:             "not yet processed by Flux requeues",
@@ -133,6 +138,53 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			ociRepository:    true,
 			ociRevision:      currentRevision,
 			hrDigest:         currentDigest,
+			failureCount:     1,
+			wantRequeueAfter: requeueAfterHelmReleaseFailure,
+			wantFailureCount: 2,
+		},
+		{
+			name:             "ready for the current chart of a non-semver tag resets the failure count without requeue",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociRevision:      latestCurrent,
+			hrDigest:         latestCurrent,
+			failureCount:     2,
+			wantPhase:        serviceprovider.StatusPhaseReady,
+			wantFailureCount: 0,
+		},
+		{
+			name:             "ready for the previous chart of a non-semver tag requeues without touching the failure count",
+			conditions:       readyCondition(metav1.ConditionTrue),
+			ociRepository:    true,
+			ociRevision:      latestCurrent,
+			hrDigest:         latestPrevious,
+			failureCount:     2,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 2,
+		},
+		{
+			name: "failure before attempting the current chart surfaces the error without counting it",
+			conditions: []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "ValuesError: boom"},
+			},
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         previousDigest,
+			failureCount:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+			wantMessage:      "boom",
+		},
+		{
+			name: "stall before any attempt is counted",
+			conditions: []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionFalse, Reason: "Reason", Message: "boom"},
+				{Type: "Stalled", Status: metav1.ConditionTrue, Reason: "Reason"},
+			},
+			ociRepository:    true,
+			ociRevision:      currentRevision,
 			failureCount:     1,
 			wantRequeueAfter: requeueAfterHelmReleaseFailure,
 			wantFailureCount: 2,
@@ -236,6 +288,12 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			if obj.Status.HelmReleaseFailureCount != tc.wantFailureCount {
 				t.Errorf("failure count: got %d, want %d", obj.Status.HelmReleaseFailureCount, tc.wantFailureCount)
 			}
+			if tc.wantMessage != "" {
+				ready := apimeta.FindStatusCondition(obj.Status.Conditions, "Ready")
+				if ready == nil || !strings.Contains(ready.Message, tc.wantMessage) {
+					t.Errorf("Ready condition message: got %+v, want it to contain %q", ready, tc.wantMessage)
+				}
+			}
 		})
 	}
 }
@@ -273,6 +331,24 @@ func TestArtifactDigest(t *testing.T) {
 	} {
 		if got := artifactDigest(revision); got != want {
 			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		revision, lastAttempted string
+		want                    bool
+	}{
+		{"3.0.0@sha256:a", "sha256:a", true},
+		{"latest@sha256:a", "latest@sha256:a", true},
+		{"sha256:a", "sha256:a", true},
+		{"latest@sha256:a", "sha256:b", false},
+		{"3.0.0@sha256:a", "sha256:b", false},
+	}
+	for _, tc := range tests {
+		if got := attemptedArtifact(tc.lastAttempted, tc.revision); got != tc.want {
+			t.Errorf("attemptedArtifact(%q, %q): got %v, want %v", tc.lastAttempted, tc.revision, got, tc.want)
 		}
 	}
 }
