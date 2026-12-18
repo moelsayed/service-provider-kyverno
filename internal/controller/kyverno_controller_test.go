@@ -113,13 +113,13 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantFailureCount: 2,
 		},
 		{
-			name:             "failure for the previous chart isn't counted",
+			name:             "failure for the previous chart isn't counted and backs off",
 			conditions:       readyCondition(metav1.ConditionFalse),
 			ociRepository:    true,
 			ociRevision:      currentRevision,
 			hrDigest:         previousDigest,
 			failureCount:     1,
-			wantRequeueAfter: progressCheckInterval,
+			wantRequeueAfter: failedCheckInterval,
 			wantPhase:        serviceprovider.StatusPhaseProgressing,
 			wantFailureCount: 1,
 		},
@@ -165,9 +165,43 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantFailureCount: 2,
 		},
 		{
+			// helm-controller failed resolving the values after a chart bump, so the digest stays on the previous
+			// chart. The breaker never sees it, so back off instead of polling every 10s.
 			name: "failure before attempting the current chart surfaces the error without counting it",
 			conditions: []metav1.Condition{
 				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "ValuesError: boom"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: "Fulfilling prerequisites"},
+			},
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         previousDigest,
+			failureCount:     1,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+			wantMessage:      "boom",
+		},
+		{
+			// helm-controller can't build a client for the target cluster on the first install, so it never
+			// records an attempted digest.
+			name: "failure before the first install backs off without counting it",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "RESTClientError", Message: "RESTClientError: boom"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: "Fulfilling prerequisites"},
+			},
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			failureCount:     1,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+			wantMessage:      "boom",
+		},
+		{
+			// The previous chart is installed and Flux hasn't attempted the current one yet, so it is about to.
+			name: "ready for the previous chart after a chart bump requeues fast",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "UpgradeSucceeded", Message: "Helm upgrade succeeded"},
 			},
 			ociRepository:    true,
 			ociRevision:      currentRevision,
@@ -176,7 +210,21 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantRequeueAfter: progressCheckInterval,
 			wantPhase:        serviceprovider.StatusPhaseProgressing,
 			wantFailureCount: 1,
-			wantMessage:      "boom",
+		},
+		{
+			// helm-controller is running an action on the current chart and hasn't recorded its digest yet.
+			name: "action in progress before the current chart is recorded requeues fast",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "Running 'upgrade' action"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason},
+			},
+			ociRepository:    true,
+			ociRevision:      currentRevision,
+			hrDigest:         previousDigest,
+			failureCount:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
 		},
 		{
 			name: "stall before any attempt is counted",
@@ -221,10 +269,33 @@ func TestReconcileHelmReleaseStatus(t *testing.T) {
 			wantPhase:        serviceprovider.StatusPhaseProgressing,
 		},
 		{
-			name:             "OCIRepository not ready requeues without counting a failure",
-			conditions:       readyCondition(metav1.ConditionFalse),
-			ociRepository:    true,
-			ociConditions:    readyCondition(metav1.ConditionFalse),
+			// source-controller after a failed fetch of a missing tag: it keeps Reconciling=True with
+			// ProgressingWithRetry until a reconcile succeeds, so only Ready=False tells that it failed. Back off,
+			// and don't count a HelmRelease failure.
+			name:          "OCIRepository fetch failure backs off without counting a failure",
+			conditions:    readyCondition(metav1.ConditionFalse),
+			ociRepository: true,
+			ociConditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+				{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+			},
+			ociRevision:      currentRevision,
+			hrDigest:         currentDigest,
+			failureCount:     1,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantFailureCount: 1,
+		},
+		{
+			// source-controller while it fetches the chart: Ready=Unknown, so keep checking quickly.
+			name:          "OCIRepository fetching requeues fast without counting a failure",
+			conditions:    readyCondition(metav1.ConditionFalse),
+			ociRepository: true,
+			ociConditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "building artifact"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason},
+			},
 			ociRevision:      currentRevision,
 			hrDigest:         currentDigest,
 			failureCount:     1,

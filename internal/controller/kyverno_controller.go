@@ -78,6 +78,14 @@ const (
 	// requeueAfterHelmReleaseFailure is how long to wait before checking a failed HelmRelease again, so that the
 	// helmReleaseMaxFailures attempts are spread over a few minutes and Flux has time to retry in between.
 	requeueAfterHelmReleaseFailure = time.Minute
+	// failedCheckInterval replaces progressCheckInterval once Flux has failed without stalling (Ready=False) on
+	// something that isn't counted by the helmReleaseMaxFailures breaker: the OCIRepository for its current
+	// generation (e.g. a missing chart tag or a pull-secret error), and the HelmRelease before it has attempted
+	// the current chart (e.g. invalid values or an unusable target-cluster kubeconfig). Flux keeps retrying those
+	// with backoff but can't fix them by itself, so polling every 10s only adds load. 30s mirrors
+	// helm-controller's --requeue-dependency. Failures on the current chart go through the breaker, which waits
+	// requeueAfterHelmReleaseFailure (1m) to spread and cap its attempts.
+	failedCheckInterval = 30 * time.Second
 )
 
 // clusterAccessName is the name of the access object containing the kubeconfig for the mcp target cluster.
@@ -212,12 +220,17 @@ func (r *KyvernoReconciler) reconcileReadyCondition(svcobj *apiv1alpha1.Kyverno,
 	if !attemptedCurrentChart(hr, ociRepo) {
 		// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
 		// helm-controller can fail before it attempts the current chart (e.g. invalid values) and then keeps the
-		// previous revision, so surface its error instead of hiding it.
+		// previous revision, so surface its error instead of hiding it. Such a failure never reaches the breaker
+		// (e.g. a RESTClientError on the first install, a ValuesError after a chart bump), so back off for it.
+		// Ready=True or Unknown means Flux is about to attempt, or is attempting, the current chart.
 		msg := "Waiting for Flux to apply the current chart"
 		if cond.Status == metav1.ConditionFalse && cond.Message != "" {
 			msg += ": " + cond.Message
 		}
 		serviceprovider.StatusProgressing(svcobj, "Waiting", msg)
+		if cond.Status == metav1.ConditionFalse {
+			return ctrl.Result{RequeueAfter: failedCheckInterval}, nil
+		}
 		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
 	return r.applyHelmReleaseCondition(svcobj, cond)
@@ -271,8 +284,14 @@ func applyOCIRepositoryStatus(svcobj *apiv1alpha1.Kyverno, ociRepo *sourcev1.OCI
 		internalstatus.Failed(svcobj, fmt.Sprintf("OCIRepository stalled: %s", ready.Message))
 		return ctrl.Result{}, true
 	default:
+		// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+		// Reconciling=True can't tell busy from failed: source-controller keeps it after a failed reconcile
+		// until one succeeds. Ready=False waits for a fix or for Flux's next retry, so back off.
 		serviceprovider.StatusProgressing(svcobj, ready.Reason, ready.Message)
-		return ctrl.Result{RequeueAfter: progressCheckInterval}, true
+		if ready.Status == metav1.ConditionUnknown {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}, true
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}, true
 	}
 }
 
